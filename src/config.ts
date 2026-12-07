@@ -4,17 +4,18 @@ function required(name: string): string {
   return value;
 }
 
-function snowflake(name: string): string {
-  const value = required(name);
+function snowflake(name: string, value = required(name)): string {
   if (!/^\d{17,20}$/.test(value)) throw new Error(`Invalid Discord ID in ${name}.`);
   return value;
 }
 
 export function discordConfig() {
+  const botsRole = process.env.DISCORD_BOTS_ROLE_ID?.trim();
   return {
     applicationId: snowflake('DISCORD_APPLICATION_ID'),
     guildId: snowflake('DISCORD_GUILD_ID'),
     roleId: snowflake('DISCORD_DJ_ROLE_ID'),
+    botsRoleId: botsRole ? snowflake('DISCORD_BOTS_ROLE_ID', botsRole) : undefined,
     token: required('DISCORD_BOT_TOKEN'),
   };
 }

@@ -7,7 +7,7 @@
 1. 在 [Discord Developer Portal](https://discord.com/developers/applications) 创建专用 Application，从 **General Information** 复制 Application ID，从 **Bot** 页面取得 Bot Token。在 **Installation** 启用 **Guild Install**，选择 `bot` 和 `applications.commands`，由有 **Manage Server** 权限的成员安装到目标服务器。
 2. 在 Discord 开启开发者模式，复制服务器 ID 和指定点歌角色 ID。给 Bot 在目标语音频道的 **View Channel**、**Connect** 和 **Speak** 权限。文本频道的 **Send Messages** 权限用于播放错误和断线提示。
 3. 在 Jellyfin 创建非管理员专用用户，允许访问和播放目标音乐库。使用该用户登录取得响应里的 `AccessToken`。Bot 启动时会调用 `/Users/Me` 核对用户身份。
-4. 首次部署时从 [配置模板](../.env.example) 创建 `.env`。填入下表所有配置。将 `.env` 权限设为 `600`，避免提交或分享含有实际凭据的文件。
+4. 首次部署时从 [配置模板](../.env.example) 创建 `.env`。按下表填写所需配置。将 `.env` 权限设为 `600`，避免提交或分享含有实际凭据的文件。
 
 ```sh
 if [ ! -e .env ]; then
@@ -21,6 +21,7 @@ chmod 600 .env
 | `DISCORD_APPLICATION_ID` | Discord Application ID |
 | `DISCORD_GUILD_ID` | 目标 Discord 服务器 ID |
 | `DISCORD_DJ_ROLE_ID` | 允许点歌和播放控制的角色 ID |
+| `DISCORD_BOTS_ROLE_ID` | 无人退出判断时排除的角色 ID，可留空 |
 | `DISCORD_BOT_TOKEN` | Discord Bot Token |
 | `JELLYFIN_URL` | Bot 运行环境可达的 Jellyfin 基础 URL，包含适用的反向代理路径 |
 | `JELLYFIN_LIBRARY` | 音乐库的精确名称，遇到同名库时可填库 ID |

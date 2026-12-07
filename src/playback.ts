@@ -18,6 +18,8 @@ interface RandomPlayback {
   failures: number;
 }
 
+const leaveAfterMs = 120_000;
+
 class PlaybackFailure extends Error {
   playedMs = 0;
 
@@ -68,6 +70,7 @@ export class PlaybackSession {
   private lastTrackId?: string;
   private trackController?: AbortController;
   private idleTimer?: ReturnType<typeof setTimeout>;
+  private emptyChannelTimer?: ReturnType<typeof setTimeout>;
   private connectionTimer?: ReturnType<typeof setTimeout>;
   private running = false;
 
@@ -75,6 +78,7 @@ export class PlaybackSession {
     channel: VoiceChannel,
     private readonly jellyfin: Jellyfin,
     private readonly notify: QueueEntry['notify'],
+    private readonly hasListeners: () => boolean,
     private readonly onClose: () => void,
   ) {
     this.channelId = channel.id;
@@ -101,6 +105,7 @@ export class PlaybackSession {
       }
     });
     if (this.connection.state.status !== VoiceConnectionStatus.Ready) this.startConnectionDeadline();
+    this.refreshAudience();
   }
 
   get busy() {
@@ -158,11 +163,28 @@ export class PlaybackSession {
     return true;
   }
 
+  refreshAudience() {
+    if (this.lifetime.signal.aborted) return;
+    if (this.hasListeners()) {
+      clearTimeout(this.emptyChannelTimer);
+      this.emptyChannelTimer = undefined;
+      return;
+    }
+    this.emptyChannelTimer ??= setTimeout(() => {
+      this.emptyChannelTimer = undefined;
+      if (!this.lifetime.signal.aborted && !this.hasListeners()) {
+        console.info('Leaving Discord voice channel after two minutes without listeners.');
+        this.close();
+      }
+    }, leaveAfterMs);
+  }
+
   close() {
     if (this.lifetime.signal.aborted) return;
     this.lifetime.abort();
     this.disableRandom();
     clearTimeout(this.idleTimer);
+    clearTimeout(this.emptyChannelTimer);
     clearTimeout(this.connectionTimer);
     this.queue.length = 0;
     this.player.stop(true);
@@ -282,7 +304,7 @@ export class PlaybackSession {
       this.connectionLost();
     } finally {
       this.running = false;
-      if (!this.lifetime.signal.aborted) this.idleTimer = setTimeout(() => this.close(), 120_000);
+      if (!this.lifetime.signal.aborted) this.idleTimer = setTimeout(() => this.close(), leaveAfterMs);
     }
   }
 

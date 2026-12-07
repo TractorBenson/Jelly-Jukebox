@@ -262,7 +262,12 @@ export function installMusicHandlers(
     }
     if (session?.channelId !== channel.id) {
       session?.close();
-      session = new PlaybackSession(channel, jellyfin, notify, () => { session = undefined; });
+      const botsRoleId = config.botsRoleId;
+      const hasListeners = () => channel.guild.voiceStates.cache.some((state) =>
+        state.channelId === channel.id
+        && state.id !== client.user?.id
+        && !(botsRoleId && state.member?.roles.cache.has(botsRoleId)));
+      session = new PlaybackSession(channel, jellyfin, notify, hasListeners, () => { session = undefined; });
     }
     return session;
   }
@@ -436,9 +441,15 @@ export function installMusicHandlers(
     });
   });
 
-  client.on('voiceStateUpdate', (_oldState, state) => {
-    if (state.id === client.user?.id && state.guild.id === config.guildId && state.channelId
-      && session && state.channelId !== session.channelId) session.connectionLost();
+  client.on('voiceStateUpdate', (oldState, state) => {
+    if (!session || state.guild.id !== config.guildId) return;
+    if (state.id === client.user?.id && state.channelId && state.channelId !== session.channelId) {
+      session.connectionLost();
+      return;
+    }
+    if (oldState.channelId === session.channelId || state.channelId === session.channelId) {
+      session.refreshAudience();
+    }
   });
 
   return () => {
