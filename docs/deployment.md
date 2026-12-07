@@ -118,5 +118,25 @@ docker compose up -d --no-build --pull never --force-recreate music-bot
 | Discord 里看不到命令 | 检查启动日志、Bot 安装状态、目标服务器 ID 和 Application ID。确认运行的是刚构建的镜像。 |
 | Bot 提示语音频道权限不足或频道已满 | 在目标语音频道的权限页核对 Bot 的查看、连接和发言权限，以及频道人数上限。 |
 | Bot 能入频道但没有声音 | 查看 Bot 日志，验证另一个已知可播放的曲目。检查 Bot 是否被服务器静音，以及是否能与 Discord 语音服务器交换 UDP 数据。 |
+| 一首歌中途被跳过 | 按下方步骤提取播放失败日志。 |
+
+### 提取播放失败日志
+
+在出现跳歌或中途停播后，从项目根目录运行以下命令，查看最近 10 分钟的播放失败和语音断线记录。
+
+```sh
+docker compose logs --since=10m --timestamps music-bot 2>&1 |
+  grep -E 'Jellyfin audio stream resumed|Track playback failed|Discord voice session ended'
+```
+
+保留故障前后相邻的记录。如果连续几首都失败，保留每一首对应的日志。单曲失败行包含 Jellyfin 曲目 ID、失败阶段、已播放时长、当时的语音连接状态和可用的错误码。Jellyfin 有提供曲目时长时，日志也会列出预期时长。服务器声明了音频字节数时，取流中断会记录已收到和应收到的字节数。排查时可以附上 Discord 提示中的歌名。
+
+如果 Jellyfin 静态音频流中断，Bot 会在文件大小和版本可验证时尝试续传。日志中的 `Jellyfin audio stream resumed` 会显示续传的字节位置。如果服务器拒绝续传、返回的文件已变更，或再次中断并达到重试限制，Bot 会记录失败并继续队列。
+
+如果没有匹配项，或故障发生得更早，可以扩大时间范围查看完整日志。
+
+```sh
+docker compose logs --since=30m --timestamps music-bot
+```
 
 在 Discord 中使用命令见 [功能与命令](commands.md)。发布前的变更检查见 [开发与特性更新](development.md)。

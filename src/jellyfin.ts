@@ -1,4 +1,5 @@
 import { Readable } from 'node:stream';
+import { AudioInputError, errorCode } from './audio.js';
 import type { jellyfinConfig } from './config.js';
 
 export interface Track {
@@ -6,6 +7,7 @@ export interface Track {
   title: string;
   artist: string;
   album: string;
+  durationMs?: number;
 }
 
 export type CollectionKind = 'album' | 'playlist';
@@ -27,6 +29,7 @@ interface Item {
   AlbumArtist?: string;
   Album?: string;
   ProductionYear?: number;
+  RunTimeTicks?: number;
 }
 
 interface ItemPage {
@@ -35,6 +38,9 @@ interface ItemPage {
 }
 
 const apiTimeout = 10_000;
+const resumeTimeout = 2_000;
+const maxAudioResumes = 2;
+const transientAudioErrors = new Set(['UND_ERR_SOCKET', 'UND_ERR_BODY_TIMEOUT', 'ECONNRESET', 'ETIMEDOUT']);
 const collectionTimeout = 30_000;
 const pageSize = 100;
 const itemIdPattern = /^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i;
@@ -47,7 +53,54 @@ function audioTracks(items: Item[]): Track[] {
       title: item.Name,
       artist: item.Artists?.join(', ') || item.AlbumArtist || '',
       album: item.Album || '',
+      ...(item.RunTimeTicks && item.RunTimeTicks > 0 ? { durationMs: item.RunTimeTicks / 10_000 } : {}),
     }));
+}
+
+const isIdentityAudio = (response: Response) => {
+  const encoding = response.headers.get('content-encoding');
+  return !encoding || encoding.toLowerCase() === 'identity';
+};
+
+async function* readAudioBody(
+  input: Readable,
+  expectedBytes: number,
+  signal: AbortSignal,
+  resume?: (offset: number) => Promise<Readable>,
+) {
+  let receivedBytes = 0;
+  let resumes = 0;
+  for (;;) {
+    let interrupted = false;
+    let code: string | undefined;
+    try {
+      for await (const chunk of input) {
+        receivedBytes += chunk.length;
+        if (receivedBytes > expectedBytes) throw new AudioInputError('Jellyfin returned more bytes than expected.');
+        yield chunk;
+      }
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof AudioInputError) throw error;
+      interrupted = true;
+      code = errorCode(error);
+    }
+    // A transport error after every advertised byte can't truncate the audio.
+    if (receivedBytes === expectedBytes) return;
+
+    const detail = `Jellyfin audio ${interrupted ? 'was interrupted' : 'ended'} after ${receivedBytes}/${expectedBytes} bytes${code ? ` (${code})` : ''}.`;
+    if (!resume || resumes >= maxAudioResumes || (interrupted && !transientAudioErrors.has(code ?? ''))) {
+      throw new AudioInputError(detail);
+    }
+    resumes++;
+    try {
+      input = await resume(receivedBytes);
+    } catch (error) {
+      signal.throwIfAborted();
+      const reason = error instanceof Error ? error.message : 'Could not request remaining audio.';
+      throw new AudioInputError(`${detail} Resume failed. ${reason}`);
+    }
+  }
 }
 
 function uniqueTitle<T extends { title: string }>(items: T[], query: string, incomplete: boolean) {
@@ -70,12 +123,14 @@ export class Jellyfin {
     };
   }
 
-  private async request(path: string, params: Record<string, string>, signal: AbortSignal) {
+  private async request(
+    path: string, params: Record<string, string>, signal: AbortSignal, headers = this.headers,
+  ) {
     const url = new URL(path, this.config.address);
     url.search = new URLSearchParams(params).toString();
     let result: Response;
     try {
-      result = await fetch(url, { headers: this.headers, signal, redirect: 'error' });
+      result = await fetch(url, { headers, signal, redirect: 'error' });
     } catch {
       signal.throwIfAborted();
       throw new Error('Cannot reach Jellyfin. Check the base URL and service network.');
@@ -224,20 +279,54 @@ export class Jellyfin {
     return candidates.find((track) => track.id !== previousId) ?? candidates[0];
   }
 
-  async openAudio(track: Track, signal: AbortSignal): Promise<Readable> {
-    if (!itemIdPattern.test(track.id)) throw new Error('Invalid Jellyfin track ID.');
+  private async requestAudio(id: string, signal: AbortSignal, range?: { offset: number; validator: string }) {
     const headerDeadline = new AbortController();
-    const timer = setTimeout(() => headerDeadline.abort(new Error('Jellyfin audio request timed out.')), apiTimeout);
+    const timer = setTimeout(
+      () => headerDeadline.abort(new Error('Jellyfin audio request timed out.')),
+      range ? resumeTimeout : apiTimeout,
+    );
     try {
-      const result = await this.request(
-        `Audio/${track.id}/stream`,
+      return await this.request(
+        `Audio/${id}/stream`,
         { static: 'true' },
         AbortSignal.any([signal, headerDeadline.signal]),
+        {
+          ...this.headers,
+          'Accept-Encoding': 'identity',
+          ...(range ? { Range: `bytes=${range.offset}-`, 'If-Range': range.validator } : {}),
+        },
       );
-      if (!result.body) throw new Error('Jellyfin returned an empty audio stream.');
-      return Readable.fromWeb(result.body, { signal });
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  async openAudio(track: Track, signal: AbortSignal): Promise<Readable> {
+    if (!itemIdPattern.test(track.id)) throw new Error('Invalid Jellyfin track ID.');
+    const result = await this.requestAudio(track.id, signal);
+    if (!result.body) throw new Error('Jellyfin returned an empty audio stream.');
+    const body = Readable.fromWeb(result.body, { signal });
+    const length = result.headers.get('content-length');
+    const expectedBytes = length && /^\d+$/.test(length) ? Number(length) : NaN;
+    if (!isIdentityAudio(result) || !Number.isSafeInteger(expectedBytes)) return body;
+
+    const etag = result.headers.get('etag');
+    const validatorHeader = etag?.startsWith('"') ? 'etag' : 'last-modified';
+    const validator = result.headers.get(validatorHeader);
+    const resume = validator && result.status === 200 && expectedBytes > 0
+      ? async (offset: number) => {
+        const partial = await this.requestAudio(track.id, signal, { offset, validator });
+        const verifiedRange = `bytes ${offset}-${expectedBytes - 1}/${expectedBytes}`;
+        const currentValidator = partial.headers.get(validatorHeader);
+        if (partial.status !== 206 || !partial.body || !isIdentityAudio(partial)
+          || partial.headers.get('content-range') !== verifiedRange
+          || (currentValidator !== null && currentValidator !== validator)) {
+          await partial.body?.cancel().catch(() => {});
+          throw new AudioInputError('Jellyfin did not return a matching audio byte range.');
+        }
+        console.info(`Jellyfin audio stream resumed (item ${track.id}, byte ${offset}/${expectedBytes}).`);
+        return Readable.fromWeb(partial.body, { signal });
+      } : undefined;
+    return Readable.from(readAudioBody(body, expectedBytes, signal, resume), { objectMode: false, signal });
   }
 }

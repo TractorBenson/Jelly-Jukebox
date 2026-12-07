@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
-import { encodeOpus } from '../dist/audio.js';
+import { AudioInputError, encodeOpus } from '../dist/audio.js';
 import { Jellyfin } from '../dist/jellyfin.js';
 
 const userId = '1'.repeat(32);
@@ -223,7 +223,109 @@ for (const format of ['mp3', 'flac']) {
 
 test('FFmpeg rejects corrupt audio', async () => {
   const encoder = encodeOpus(Readable.from([Buffer.from('invalid audio')]), AbortSignal.timeout(5000));
-  await assert.rejects(Promise.all([encoder.output.toArray(), encoder.done]));
+  await assert.rejects(Promise.all([encoder.output.toArray(), encoder.done]), /FFmpeg .*exit/);
+});
+
+function interruptedResponse(payload, headers, status = 200) {
+  let sent = false;
+  const body = new ReadableStream({
+    async pull(controller) {
+      if (!sent) {
+        sent = true;
+        controller.enqueue(payload);
+        return;
+      }
+      await new Promise(setImmediate);
+      controller.error(Object.assign(new Error('socket closed'), { code: 'UND_ERR_SOCKET' }));
+    },
+  }, { highWaterMark: 0 });
+  return new Response(body, { status, headers });
+}
+
+test('Jellyfin audio accepts a late socket close only after all advertised bytes arrive', async (t) => {
+  const track = { id: trackId, title: 'Fixture', artist: '', album: '' };
+  const jellyfin = new Jellyfin({
+    address: new URL('https://example.test/'),
+    token: 'testtoken',
+    library: 'Music',
+    deviceId: 'test-device',
+  });
+  const payload = Buffer.from('test audio');
+  const response = (length) => interruptedResponse(payload, { 'Content-Length': String(length) });
+  const responses = [response(payload.length), response(payload.length + 1)];
+  t.mock.method(globalThis, 'fetch', async () => responses.shift());
+
+  const complete = await jellyfin.openAudio(track, new AbortController().signal);
+  assert.deepEqual(Buffer.concat(await complete.toArray()), payload);
+  const truncated = await jellyfin.openAudio(track, new AbortController().signal);
+  await assert.rejects(truncated.toArray(), (error) => {
+    assert.ok(error instanceof AudioInputError);
+    assert.equal(error.message, `Jellyfin audio was interrupted after ${payload.length}/${payload.length + 1} bytes (UND_ERR_SOCKET).`);
+    return true;
+  });
+});
+
+test('Jellyfin resumes a socket reset from the exact offset without replaying earlier bytes', async (t) => {
+  const track = { id: trackId, title: 'Fixture', artist: '', album: '' };
+  const jellyfin = new Jellyfin({
+    address: new URL('https://example.test/jellyfin/'),
+    token: 'testtoken',
+    library: 'Music',
+    deviceId: 'test-device',
+  });
+  const modified = 'Wed, 21 Oct 2015 07:28:00 GMT';
+  const responses = [
+    interruptedResponse(Buffer.from('ab'), { 'Content-Length': '6', 'Last-Modified': modified }),
+    interruptedResponse(Buffer.from('c'), { 'Content-Range': 'bytes 2-5/6', 'Last-Modified': modified }, 206),
+    new Response('def', { status: 206, headers: { 'Content-Range': 'bytes 3-5/6', 'Last-Modified': modified } }),
+  ];
+  const fetch = t.mock.method(globalThis, 'fetch', async () => responses.shift());
+  const stream = await jellyfin.openAudio(track, new AbortController().signal);
+  assert.equal(Buffer.concat(await stream.toArray()).toString(), 'abcdef');
+  const retryCalls = fetch.mock.calls.slice(1);
+  assert.deepEqual(retryCalls.map(({ arguments: [, request] }) => request.headers.Range), ['bytes=2-', 'bytes=3-']);
+  for (const { arguments: [url, request] } of retryCalls) {
+    assert.equal(url.pathname, `/jellyfin/Audio/${trackId}/stream`);
+    assert.equal(url.search, '?static=true');
+    assert.equal(request.headers['If-Range'], modified);
+    assert.equal(request.headers['Accept-Encoding'], 'identity');
+  }
+});
+
+test('Jellyfin refuses a full or changed response to an audio resume request', async (t) => {
+  const track = { id: trackId, title: 'Fixture', artist: '', album: '' };
+  const jellyfin = new Jellyfin({
+    address: new URL('https://example.test/'),
+    token: 'testtoken',
+    library: 'Music',
+    deviceId: 'test-device',
+  });
+  const responses = [
+    interruptedResponse(Buffer.from('ab'), { 'Content-Length': '6', ETag: '"original"' }),
+    new Response('abcdef', { status: 200 }),
+    interruptedResponse(Buffer.from('ab'), { 'Content-Length': '6', ETag: '"original"' }),
+    new Response('cdef', { status: 206, headers: { 'Content-Range': 'bytes 2-5/6', ETag: '"changed"' } }),
+  ];
+  const fetch = t.mock.method(globalThis, 'fetch', async () => responses.shift());
+  for (let request = 0; request < 2; request++) {
+    const stream = await jellyfin.openAudio(track, new AbortController().signal);
+    await assert.rejects(stream.toArray(), /after 2\/6 bytes .*Resume failed.*matching audio byte range/);
+  }
+  assert.equal(fetch.mock.callCount(), 4);
+  assert.equal(fetch.mock.calls[1].arguments[1].headers['If-Range'], '"original"');
+});
+
+test('FFmpeg reports an interrupted input separately from an encoding failure', async () => {
+  const input = new Readable({
+    read() { this.destroy(Object.assign(new Error('upstream disconnected'), { code: 'ECONNRESET' })); },
+  });
+  const controller = new AbortController();
+  try {
+    const encoder = encodeOpus(input, controller.signal);
+    await assert.rejects(encoder.done, /Audio input was interrupted \(ECONNRESET\)/);
+  } finally {
+    controller.abort();
+  }
 });
 
 test('Aborting a track tears down a stalled input stream', async () => {

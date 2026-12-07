@@ -2,10 +2,9 @@ import {
   AudioPlayerStatus, NoSubscriberBehavior, StreamType, VoiceConnectionStatus,
   createAudioPlayer, createAudioResource, entersState, joinVoiceChannel,
 } from '@discordjs/voice';
-import type { AudioPlayer, VoiceConnection } from '@discordjs/voice';
+import type { AudioPlayer, AudioResource, VoiceConnection } from '@discordjs/voice';
 import type { VoiceChannel } from 'discord.js';
-import type { Readable } from 'node:stream';
-import { encodeOpus } from './audio.js';
+import { AudioInputError, encodeOpus, errorCode } from './audio.js';
 import type { Jellyfin, Track } from './jellyfin.js';
 
 interface QueueEntry {
@@ -19,16 +18,27 @@ interface RandomPlayback {
   failures: number;
 }
 
-function playOgg(player: AudioPlayer, output: Readable, signal: AbortSignal) {
+class PlaybackFailure extends Error {
+  playedMs = 0;
+
+  constructor(readonly stage: string, message: string) {
+    super(message);
+  }
+}
+
+function playOgg(player: AudioPlayer, resource: AudioResource, signal: AbortSignal) {
   return new Promise<void>((resolve, reject) => {
     signal.throwIfAborted();
 
     const startupTimer = setTimeout(() => {
-      reject(new Error('Timed out while buffering audio.'));
+      reject(new PlaybackFailure('音频缓冲', 'Timed out while buffering audio.'));
     }, 15_000);
     const onPlaying = () => clearTimeout(startupTimer);
     const onIdle = () => resolve();
-    const onError = (error: Error) => reject(error);
+    const onError = (error: Error) => {
+      const code = errorCode(error);
+      reject(new PlaybackFailure('语音播放', `Audio player reported a stream error${code ? ` (${code})` : ''}.`));
+    };
     const onAbort = () => reject(signal.reason);
     player.once(AudioPlayerStatus.Playing, onPlaying);
     player.once(AudioPlayerStatus.Idle, onIdle);
@@ -41,7 +51,7 @@ function playOgg(player: AudioPlayer, output: Readable, signal: AbortSignal) {
       player.off('error', onError);
     }, { once: true });
 
-    player.play(createAudioResource(output, { inputType: StreamType.OggOpus, silencePaddingFrames: 0 }));
+    player.play(resource);
   });
 }
 
@@ -176,25 +186,47 @@ export class PlaybackSession {
     // Closing the track also stops its HTTP input and FFmpeg on every exit path.
     const cleanup = new AbortController();
     const audioSignal = AbortSignal.any([signal, cleanup.signal]);
+    let resource: AudioResource | undefined;
+    let stage = 'Jellyfin 取流';
     try {
       const input = await this.jellyfin.openAudio(entry.track, audioSignal);
+      stage = '音频编码';
       const encoder = encodeOpus(input, audioSignal);
-      const played = playOgg(this.player, encoder.output, audioSignal);
+      const encoded = encoder.done.catch((error: unknown) => {
+        if (error instanceof AudioInputError) throw new PlaybackFailure('Jellyfin 音频流', error.message);
+        const message = error instanceof Error && error.message.startsWith('FFmpeg ')
+          ? error.message : `FFmpeg process failed${errorCode(error) ? ` (${errorCode(error)})` : ''}.`;
+        throw new PlaybackFailure('音频编码', message);
+      });
+      // Consume the process rejection even if constructing the Discord resource throws.
+      void encoded.catch(() => {});
+      stage = '语音播放';
+      resource = createAudioResource(encoder.output, { inputType: StreamType.OggOpus, silencePaddingFrames: 0 });
+      const played = playOgg(this.player, resource, audioSignal);
       await Promise.all([
-        encoder.done,
+        encoded,
         played.then(async () => {
           // Idle can also mean that the player ran out of frames while the input stalled.
           const deadline = AbortSignal.timeout(5_000);
           await new Promise<void>((resolve, reject) => {
-            const timeout = () => reject(new Error('Jellyfin audio stopped producing frames.'));
+            const timeout = () => reject(new PlaybackFailure('音频缓冲', 'Audio stopped producing packets.'));
             deadline.addEventListener('abort', timeout, { once: true });
-            void encoder.done.then(
+            void encoded.then(
               () => { deadline.removeEventListener('abort', timeout); resolve(); },
               (error: unknown) => { deadline.removeEventListener('abort', timeout); reject(error); },
             );
           });
         }),
       ]);
+      if (!resource.playbackDuration) {
+        throw new PlaybackFailure('语音播放', 'Audio ended before the first Opus packet.');
+      }
+    } catch (error) {
+      const detail = error instanceof Error && /^(?:Jellyfin (?:returned|audio request)|Cannot reach Jellyfin)/.test(error.message)
+        ? error.message : 'Could not prepare the audio stream.';
+      const failure = error instanceof PlaybackFailure ? error : new PlaybackFailure(stage, detail);
+      failure.playedMs = resource?.playbackDuration ?? 0;
+      throw failure;
     } finally {
       cleanup.abort();
       this.player.stop(true);
@@ -229,10 +261,13 @@ export class PlaybackSession {
         try {
           await this.play(entry, signal);
           if (automatic) automatic.failures = 0;
-        } catch {
+        } catch (error) {
           if (!signal.aborted) {
-            console.warn(`Track playback failed (Jellyfin item ${entry.track.id}).`);
-            entry.notify('歌曲无法播放，已跳过', entry.track);
+            const failure = error instanceof PlaybackFailure ? error : new PlaybackFailure('播放', 'Unknown playback failure.');
+            const seconds = (failure.playedMs / 1_000).toFixed(1);
+            const expected = entry.track.durationMs ? `/${(entry.track.durationMs / 1_000).toFixed(1)}s expected` : '';
+            console.warn(`Track playback failed (Jellyfin item ${entry.track.id}, stage ${failure.stage}, played ${seconds}s${expected}, voice ${this.connection.state.status}). ${failure.message}`);
+            entry.notify(`歌曲播放失败，已跳过（${failure.stage}）`, entry.track);
             if (automatic && this.randomPlayback === automatic && ++automatic.failures >= 3) {
               this.disableRandom();
               automatic.notify('连续三首随机歌曲无法播放，已关闭连续随机。');
