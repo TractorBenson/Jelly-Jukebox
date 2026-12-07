@@ -1,8 +1,8 @@
 import {
   ChannelType, escapeMarkdown, MessageFlags, SlashCommandBuilder,
-  ActionRowBuilder, PermissionFlagsBits, StringSelectMenuBuilder,
+  PermissionFlagsBits,
 } from 'discord.js';
-import type { ChatInputCommandInteraction, Client, StringSelectMenuInteraction, VoiceChannel } from 'discord.js';
+import type { AutocompleteInteraction, ChatInputCommandInteraction, Client, VoiceChannel } from 'discord.js';
 import type { discordConfig } from './config.js';
 import type { Jellyfin, Track } from './jellyfin.js';
 import { PlaybackSession } from './playback.js';
@@ -10,7 +10,8 @@ import { PlaybackSession } from './playback.js';
 const play = new SlashCommandBuilder()
   .setName('play')
   .setDescription('搜索 Jellyfin 曲库并点歌')
-  .addStringOption((option) => option.setName('query').setDescription('歌曲名称').setRequired(true).setMaxLength(150));
+  .addStringOption((option) => option.setName('query').setDescription('输入歌名，从候选中选歌')
+    .setRequired(true).setMaxLength(150).setAutocomplete(true));
 
 const controls = {
   queue: '查看播放队列',
@@ -23,7 +24,6 @@ const controls = {
 
 const randomActions = {
   add: '随机选一首加入队尾',
-  next: '跳过当前歌曲，下一首播放随机歌曲',
   on: '开启连续随机，队列播完后自动补歌',
   off: '关闭连续随机，继续播完当前歌曲和队列',
 };
@@ -42,15 +42,18 @@ export const commands = [
     new SlashCommandBuilder().setName(name).setDescription(description).toJSON()),
 ];
 
-type MusicInteraction = ChatInputCommandInteraction | StringSelectMenuInteraction;
-const selectionPrefix = 'music:';
+type MusicInteraction = ChatInputCommandInteraction | AutocompleteInteraction;
+const choicePrefix = 'track:';
+const suggestionLifetime = 120_000;
+const suggestionTimeout = 1_100;
 const truncate = (value: string, max: number) => value.length > max
   ? value.slice(0, max - 2).replace(/[\uD800-\uDBFF]$/u, '') + '…'
   : value;
 const plain = (text: string) => text.replace(/\s+/gu, ' ').trim();
 const label = (text: string, max: number) => truncate(plain(text), max);
-const trackText = (track: Track) => escapeMarkdown(label([track.title, track.artist, track.album]
-  .filter(Boolean).join(' · '), 100));
+const trackLabel = (track: Track) => label([track.title, track.artist, track.album]
+  .filter(Boolean).join(' · '), 100);
+const trackText = (track: Track) => escapeMarkdown(trackLabel(track));
 const privateReply = { flags: MessageFlags.Ephemeral as const, allowedMentions: { parse: [] } };
 
 export function installMusicHandlers(
@@ -60,16 +63,29 @@ export function installMusicHandlers(
 ) {
   let session: PlaybackSession | undefined;
   let shuttingDown = false;
-  const pending = new Map<string, {
-    customId: string;
-    channelId: string;
-    tracks: Track[];
-    expiry: ReturnType<typeof setTimeout>;
+  const searches = new Map<string, AbortController>();
+  const suggestions = new Map<string, {
+    batches: { channelId: string; tracks: Track[]; expiresAt: number }[];
+    timer: ReturnType<typeof setTimeout>;
   }>();
 
-  function forgetSelection(userId: string) {
-    clearTimeout(pending.get(userId)?.expiry);
-    pending.delete(userId);
+  function rememberSuggestions(userId: string, channelId: string, tracks: Track[]) {
+    const now = Date.now();
+    const previous = suggestions.get(userId);
+    clearTimeout(previous?.timer);
+    const batches = previous?.batches.filter((batch) => batch.expiresAt > now).slice(0, 2) ?? [];
+    batches.unshift({ channelId, tracks, expiresAt: now + suggestionLifetime });
+    const timer = setTimeout(() => suggestions.delete(userId), suggestionLifetime);
+    suggestions.set(userId, { batches, timer });
+  }
+
+  function suggestedTrack(userId: string, channelId: string, id: string) {
+    const now = Date.now();
+    for (const batch of suggestions.get(userId)?.batches ?? []) {
+      if (batch.channelId !== channelId || batch.expiresAt <= now) continue;
+      const match = batch.tracks.find((track) => track.id === id);
+      if (match) return match;
+    }
   }
 
   function getVoiceChannel(interaction: MusicInteraction): VoiceChannel | string {
@@ -78,16 +94,16 @@ export function installMusicHandlers(
 
     const channel = interaction.guild.voiceStates.cache.get(interaction.user.id)?.channel;
     if (channel?.type !== ChannelType.GuildVoice) return '请先加入一个普通语音频道。';
-    const startsPlayback = interaction.isStringSelectMenu() || (interaction.isChatInputCommand()
-      && (interaction.commandName === 'play'
-        || (interaction.commandName === 'random' && interaction.options.getSubcommand() !== 'off')));
+    const startsPlayback = interaction.commandName === 'play'
+      || (interaction.isChatInputCommand() && interaction.commandName === 'random'
+        && interaction.options.getSubcommand() !== 'off');
     if (session && session.channelId !== channel.id && (session.busy || !startsPlayback)) {
       return '请在 Bot 当前所在的语音频道内操作。';
     }
     return channel;
   }
 
-  function notifier(interaction: MusicInteraction) {
+  function notifier(interaction: ChatInputCommandInteraction) {
     const textChannel = interaction.channel;
     return (message: string, track?: Track) => {
       if (textChannel?.isSendable()) {
@@ -96,6 +112,83 @@ export function installMusicHandlers(
           .catch(() => console.warn('Could not send playback status to the Discord text channel.'));
       }
     };
+  }
+
+  async function autocomplete(interaction: AutocompleteInteraction) {
+    const userId = interaction.user.id;
+    searches.get(userId)?.abort();
+    const focused = interaction.options.getFocused(true);
+    const query = focused.value.trim();
+    const channel = getVoiceChannel(interaction);
+    if (focused.name !== 'query' || !query || query.length > 150 || query.startsWith(choicePrefix)
+      || typeof channel === 'string') {
+      await interaction.respond([]);
+      return;
+    }
+
+    const controller = new AbortController();
+    searches.set(userId, controller);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(suggestionTimeout)]);
+    try {
+      const tracks = await jellyfin.search(query, signal).catch(() => []);
+      const currentChannel = getVoiceChannel(interaction);
+      if (signal.aborted || typeof currentChannel === 'string' || currentChannel.id !== channel.id || !tracks.length) {
+        await interaction.respond([]);
+        return;
+      }
+      rememberSuggestions(userId, channel.id, tracks);
+      await interaction.respond(tracks.map((track) => ({
+        name: trackLabel(track) || '未命名歌曲',
+        value: choicePrefix + track.id,
+      })));
+    } finally {
+      if (searches.get(userId) === controller) searches.delete(userId);
+    }
+  }
+
+  async function handlePlay(interaction: ChatInputCommandInteraction, channel: VoiceChannel) {
+    const query = interaction.options.getString('query', true).trim();
+    if (!query) {
+      await interaction.reply({ ...privateReply, content: '请输入歌曲名称。' });
+      return;
+    }
+
+    const previous = session?.channelId === channel.id ? session : undefined;
+    const selected = query.startsWith(choicePrefix);
+    const choice = selected
+      ? suggestedTrack(interaction.user.id, channel.id, query.slice(choicePrefix.length))
+      : undefined;
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    const track = selected ? choice : await jellyfin.exactTrack(query);
+    if (shuttingDown) return;
+    const currentChannel = getVoiceChannel(interaction);
+    if (typeof currentChannel === 'string') {
+      await interaction.editReply(currentChannel);
+      return;
+    }
+    if (currentChannel.id !== channel.id || (previous && previous !== session)) {
+      await interaction.editReply('语音频道或播放会话已变更，请重新执行 /play。');
+      return;
+    }
+    if (!track || track === 'ambiguous') {
+      let content = '没找到完全匹配的歌曲，请输入部分歌名并从输入框候选中选择。';
+      if (selected) content = '这首候选已失效，请重新输入歌名并选择。';
+      else if (track === 'ambiguous') content = '无法确定唯一曲目，请从输入框候选中选择。';
+      await interaction.editReply(content);
+      return;
+    }
+
+    const notify = notifier(interaction);
+    const target = sessionFor(currentChannel, notify);
+    if (typeof target === 'string') {
+      await interaction.editReply(target);
+      return;
+    }
+    target.enqueue({ track, notify });
+    await interaction.editReply({
+      content: `已加入队列 · ${trackText(track)}`,
+      allowedMentions: { parse: [] },
+    });
   }
 
   function sessionFor(channel: VoiceChannel, notify: ReturnType<typeof notifier>) {
@@ -162,18 +255,17 @@ export function installMusicHandlers(
       await interaction.editReply(target);
       return;
     }
-    target.enqueue({ track, notify }, action === 'next');
-    const result = action === 'next' ? '下一首随机歌曲' : '已加入随机歌曲';
-    await interaction.editReply({ content: `${result} · ${trackText(track)}`, allowedMentions: { parse: [] } });
+    target.enqueue({ track, notify });
+    await interaction.editReply({ content: `已加入随机歌曲 · ${trackText(track)}`, allowedMentions: { parse: [] } });
   }
 
-  async function handle(interaction: MusicInteraction) {
-    if (interaction.isChatInputCommand() && interaction.commandName === 'help' && interaction.guildId === config.guildId) {
+  async function handle(interaction: ChatInputCommandInteraction) {
+    if (interaction.commandName === 'help' && interaction.guildId === config.guildId) {
       await interaction.reply({
         ...privateReply,
         content: [
           '**Jelly Jukebox 用法**',
-          `拥有 <@&${config.roleId}> 的成员可以加入普通语音频道，然后用 \`/play\` 搜歌并从结果中选一首加入队列。`,
+          `拥有 <@&${config.roleId}> 的成员可以加入普通语音频道，用 \`/play\` 输入歌名，从输入框候选中选歌后发送。`,
           '播放期间，请在 Bot 所在的语音频道内点歌和操作。',
           '',
           `\`/play query:歌名\` · ${play.description}`,
@@ -184,7 +276,7 @@ export function installMusicHandlers(
       });
       return;
     }
-    if (interaction.isChatInputCommand() && interaction.commandName === 'random'
+    if (interaction.commandName === 'random'
       && interaction.options.getSubcommand() === 'help' && interaction.guildId === config.guildId) {
       await interaction.reply({
         ...privateReply,
@@ -203,62 +295,13 @@ export function installMusicHandlers(
       await interaction.reply({ ...privateReply, content: channel });
       return;
     }
-    if (interaction.isStringSelectMenu()) {
-      const selection = pending.get(interaction.user.id);
-      const rawIndex = interaction.values[0];
-      const track = /^\d$/.test(rawIndex ?? '') ? selection?.tracks[Number(rawIndex)] : undefined;
-
-      if (selection?.customId !== interaction.customId || selection.channelId !== channel.id || !track) {
-        await interaction.reply({ ...privateReply, content: '这组结果已失效，请重新使用 /play。' });
-        return;
-      }
-      const notify = notifier(interaction);
-      const target = sessionFor(channel, notify);
-      if (typeof target === 'string') {
-        await interaction.reply({ ...privateReply, content: target });
-        return;
-      }
-      forgetSelection(interaction.user.id);
-      target.enqueue({ track, notify });
-      await interaction.update({ content: `已加入队列 · ${trackText(track)}`, components: [], allowedMentions: { parse: [] } });
-      return;
-    }
-
     if (interaction.commandName === 'random') {
       await handleRandom(interaction, channel);
       return;
     }
 
     if (interaction.commandName === 'play') {
-      const query = interaction.options.getString('query', true).trim();
-      if (!query) {
-        await interaction.reply({ ...privateReply, content: '请输入歌曲名称。' });
-        return;
-      }
-
-      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-      const tracks = await jellyfin.search(query);
-      if (shuttingDown) return;
-      if (!tracks.length) {
-        await interaction.editReply('没找到匹配的歌曲。');
-        return;
-      }
-      const customId = selectionPrefix + interaction.id;
-      const menu = new StringSelectMenuBuilder()
-        .setCustomId(customId)
-        .setPlaceholder('选择要播放的歌曲')
-        .addOptions(tracks.map((track, index) => ({
-          label: label(`${index + 1}. ${track.title}`, 100),
-          description: label([track.artist, track.album].filter(Boolean).join(' · '), 100) || '艺人和专辑未知',
-          value: String(index),
-        })));
-      forgetSelection(interaction.user.id);
-      const expiry = setTimeout(() => forgetSelection(interaction.user.id), 120_000);
-      pending.set(interaction.user.id, { customId, channelId: channel.id, tracks, expiry });
-      await interaction.editReply({
-        content: '选择一首歌曲加入队列。',
-        components: [new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(menu)],
-      });
+      await handlePlay(interaction, channel);
       return;
     }
 
@@ -299,14 +342,19 @@ export function installMusicHandlers(
 
   client.on('interactionCreate', (interaction) => {
     if (shuttingDown) return;
-    if (!(interaction.isChatInputCommand() && commands.some(({ name }) => name === interaction.commandName))
-      && !(interaction.isStringSelectMenu() && interaction.customId.startsWith(selectionPrefix))) return;
+    if (interaction.isAutocomplete()) {
+      if (interaction.commandName === 'play') {
+        void autocomplete(interaction).catch(() => console.warn('Could not acknowledge Discord autocomplete.'));
+      }
+      return;
+    }
+    if (!interaction.isChatInputCommand() || !commands.some(({ name }) => name === interaction.commandName)) return;
 
     void handle(interaction).catch(async () => {
       console.warn('Could not process a Discord music interaction.');
       try {
         const content = '处理请求失败，请重试。若问题持续，请管理员查看 Bot 日志。';
-        if (interaction.deferred) await interaction.editReply({ content, components: [] });
+        if (interaction.deferred) await interaction.editReply({ content });
         else if (!interaction.replied) await interaction.reply({ ...privateReply, content });
       } catch {
         console.warn('Could not acknowledge a Discord music interaction.');
@@ -322,6 +370,9 @@ export function installMusicHandlers(
   return () => {
     shuttingDown = true;
     session?.close();
-    for (const userId of pending.keys()) forgetSelection(userId);
+    for (const controller of searches.values()) controller.abort();
+    searches.clear();
+    for (const { timer } of suggestions.values()) clearTimeout(timer);
+    suggestions.clear();
   };
 }

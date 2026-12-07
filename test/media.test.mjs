@@ -66,6 +66,42 @@ test('Jellyfin rejects an invalid user credential before making library requests
   assert.equal(request.mock.callCount(), 1);
 });
 
+test('Jellyfin requires a unique exact title and declines incomplete search results', async (t) => {
+  const exact = { Id: trackId, Name: '夜曲', Type: 'Audio' };
+  const partial = { Id: '4'.repeat(32), Name: '夜曲现场', Type: 'Audio' };
+  const sameName = { Id: '5'.repeat(32), Name: '夜曲', Type: 'Audio' };
+  const responses = [
+    Response.json({ Id: userId }),
+    Response.json({ Items: [{ Id: libraryId, Name: 'Music', CollectionType: 'music' }] }),
+    Response.json({ Items: [exact, partial], TotalRecordCount: 2 }),
+    Response.json({ Items: [exact, sameName], TotalRecordCount: 2 }),
+    Response.json({ Items: [exact], TotalRecordCount: 101 }),
+    Response.json({ Items: [partial], TotalRecordCount: 1 }),
+    Response.json({ Items: [exact, partial] }),
+  ];
+  const fetch = t.mock.method(globalThis, 'fetch', async () => responses.shift());
+  const jellyfin = new Jellyfin({
+    address: new URL('https://example.test/'),
+    token: 'testtoken',
+    library: 'Music',
+    deviceId: 'test-device',
+  });
+  await jellyfin.connect();
+  assert.equal((await jellyfin.exactTrack('夜曲')).id, trackId);
+  assert.equal(await jellyfin.exactTrack('夜曲'), 'ambiguous');
+  assert.equal(await jellyfin.exactTrack('夜曲'), 'ambiguous');
+  assert.equal(await jellyfin.exactTrack('夜曲'), undefined);
+
+  const controller = new AbortController();
+  assert.equal((await jellyfin.search('夜', controller.signal)).length, 2);
+  const [autocompleteUrl, options] = fetch.mock.calls.at(-1).arguments;
+  assert.equal(autocompleteUrl.searchParams.get('searchTerm'), '夜');
+  assert.equal(autocompleteUrl.searchParams.get('limit'), '10');
+  assert.equal(autocompleteUrl.searchParams.get('parentId'), libraryId);
+  controller.abort();
+  assert.equal(options.signal.aborted, true);
+});
+
 test('Jellyfin random selection stays in the music library and avoids back-to-back repeats when possible', async (t) => {
   const repeat = { Id: trackId, Name: 'Previous', Type: 'Audio' };
   const other = { Id: '4'.repeat(32), Name: 'Another', Type: 'Audio' };

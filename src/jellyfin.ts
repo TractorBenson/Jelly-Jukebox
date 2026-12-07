@@ -72,30 +72,47 @@ export class Jellyfin {
     this.library = { userId: user.Id, parentId: matches[0].Id };
   }
 
-  private async getTracks(params: Record<string, string>, signal?: AbortSignal): Promise<Track[]> {
+  private async getTracks(params: Record<string, string>, signal?: AbortSignal) {
     if (!this.library) throw new Error('Jellyfin music library is not connected.');
-    const { Items } = await this.json<{ Items: Item[] }>('Items', {
+    const { Items, TotalRecordCount } = await this.json<{ Items: Item[]; TotalRecordCount?: number }>('Items', {
       ...this.library,
       recursive: 'true',
       includeItemTypes: 'Audio',
       enableTotalRecordCount: 'false',
       ...params,
     }, signal);
-    return Items.filter((item) => item.Type === 'Audio' && itemIdPattern.test(item.Id))
+    const tracks = Items.filter((item) => item.Type === 'Audio' && itemIdPattern.test(item.Id))
       .map((item) => ({
         id: item.Id,
         title: item.Name,
         artist: item.Artists?.join(', ') || item.AlbumArtist || '',
         album: item.Album || '',
       }));
+    return { tracks, total: TotalRecordCount, returned: Items.length };
   }
 
-  async search(query: string): Promise<Track[]> {
-    return (await this.getTracks({ searchTerm: query, limit: '10' })).slice(0, 10);
+  async search(query: string, signal?: AbortSignal): Promise<Track[]> {
+    return (await this.getTracks({ searchTerm: query, limit: '10' }, signal)).tracks.slice(0, 10);
+  }
+
+  async exactTrack(query: string): Promise<Track | 'ambiguous' | undefined> {
+    const limit = 100;
+    const result = await this.getTracks({
+      searchTerm: query,
+      limit: String(limit),
+      enableTotalRecordCount: 'true',
+    });
+    const normalize = (title: string) => title.trim().normalize('NFC').toLowerCase();
+    const title = normalize(query);
+    const exact = result.tracks.filter((track) => normalize(track.title) === title);
+    // Don't pick for the user if the result was truncated and may hide another exact match.
+    if (exact.length > 1 || (result.total ?? result.returned) > result.returned
+      || (result.total === undefined && result.returned >= limit)) return 'ambiguous';
+    return exact[0];
   }
 
   async randomTrack(previousId?: string, signal?: AbortSignal): Promise<Track | undefined> {
-    const candidates = await this.getTracks({ sortBy: 'Random', limit: '2' }, signal);
+    const { tracks: candidates } = await this.getTracks({ sortBy: 'Random', limit: '2' }, signal);
     return candidates.find((track) => track.id !== previousId) ?? candidates[0];
   }
 

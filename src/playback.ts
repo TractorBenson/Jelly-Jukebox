@@ -107,13 +107,8 @@ export class PlaybackSession {
     };
   }
 
-  enqueue(entry: QueueEntry, playNext = false) {
-    if (playNext) {
-      this.queue.unshift(entry);
-      this.skip();
-    } else {
-      this.queue.push(entry);
-    }
+  enqueue(entry: QueueEntry) {
+    this.queue.push(entry);
     this.start();
   }
 
