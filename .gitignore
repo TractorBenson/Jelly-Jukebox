@@ -1,3 +1,10 @@
 .env
+.env.*
+!.env.example
+/info.md
 node_modules/
 dist/
+__pycache__/
+*.pyc
+*.swp
+*.swo
