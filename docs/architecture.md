@@ -21,7 +21,7 @@ flowchart LR
 | [src/index.ts](../src/index.ts) | 验证 Jellyfin 音乐库，登录 Discord，注册目标服务器的斜杠指令，处理退出信号。 |
 | [src/config.ts](../src/config.ts) | 从环境变量读取 Discord ID、令牌、Jellyfin 地址及曲库，构造稳定的 Jellyfin 客户端设备 ID。 |
 | [src/commands.ts](../src/commands.ts) | 定义指令和帮助，检查 Discord 角色与语音频道，处理输入框自动补全和队列操作，创建或复用播放会话。 |
-| [src/jellyfin.ts](../src/jellyfin.ts) | 使用用户令牌获取身份、定位音乐库、搜索和随机选歌，将音频响应转换为可读流。 |
+| [src/jellyfin.ts](../src/jellyfin.ts) | 使用用户令牌获取身份、定位音乐库、搜索和随机选歌、读取专辑及歌单，并将音频响应转换为可读流。 |
 | [src/playback.ts](../src/playback.ts) | 管理语音连接、当前歌曲、待播队列、连续随机及停止、切歌、断线等状态变化。 |
 | [src/audio.ts](../src/audio.ts) | 通过管道把 Jellyfin 音频流交给 FFmpeg，输出 48 kHz 双声道 Ogg Opus，并在取消时终止进程。 |
 
@@ -35,6 +35,8 @@ flowchart LR
 
 - 搜索与随机选歌都调用 `GET /Items`，附上 Jellyfin 用户 ID、音乐库 ID 和 `Audio` 类型过滤。`/play` 的自动补全最多返回 10 首，并在有新输入时取消同一用户上一次尚未完成的搜索。补全查询超过约 1 秒时返回空候选。
 - 候选值携带曲目 ID。Bot 绑定最近的候选批次到请求者及语音频道，提交时只接受该用户在该频道所得的未过期候选，并重新检查角色和会话。候选有效期两分钟。直接输入歌名时，仅在查到唯一精确匹配且结果完整时入队。
+- 专辑与歌单复用自动补全。候选值包含项目类型与 Jellyfin ID。提交后分页展开曲目，专辑按碟号与曲号读取，歌单按 Jellyfin 保存的顺序读取，再用配置音乐库校验歌单音频项。
+- 取回并校验完整曲目列表后，按原顺序、随机顺序或倒序一次性追加到队尾。批次内的相对顺序不会被并发入队的其他请求打断。曲目读取失败或会话变化时不入队。
 - 每个实例维护一个语音会话。空闲时，新的点歌请求可以让 Bot 加入请求者所在频道。有当前歌曲、待播歌曲或连续随机任务时，该会话归当前语音频道使用。
 - 播放时按歌曲 ID 请求 `GET /Audio/{itemId}/stream?static=true`，边读边编码。Jellyfin 用户令牌只在 Bot 发给 Jellyfin 的请求头里使用。音频资源经 `@discordjs/voice` 通过 Discord 语音连接发送，语音库处理 DAVE 加密。
 - 队列状态保存在进程内。手动点歌和 `/random add` 按入队顺序处理。连续随机只在队列为空时向 Jellyfin 请求补歌。如果抽歌期间收到了新的入队请求，先播已有队列。

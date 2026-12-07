@@ -108,7 +108,11 @@ export class PlaybackSession {
   }
 
   enqueue(entry: QueueEntry) {
-    this.queue.push(entry);
+    this.enqueueBatch([entry]);
+  }
+
+  enqueueBatch(entries: QueueEntry[]) {
+    for (const entry of entries) this.queue.push(entry);
     this.start();
   }
 

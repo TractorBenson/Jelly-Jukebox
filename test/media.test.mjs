@@ -133,6 +133,80 @@ test('Jellyfin random selection stays in the music library and avoids back-to-ba
   assert.equal(url.searchParams.has('searchTerm'), false);
 });
 
+test('Jellyfin searches for albums in the music library and reads every disc in order', async (t) => {
+  const albumId = '4'.repeat(32);
+  const first = { Id: trackId, Name: 'Disc one', Type: 'Audio' };
+  const second = { Id: '5'.repeat(32), Name: 'Disc two', Type: 'Audio' };
+  const responses = [
+    Response.json({ Id: userId }),
+    Response.json({ Items: [{ Id: libraryId, Name: 'Music', CollectionType: 'music' }] }),
+    Response.json({ Items: [{
+      Id: albumId, Name: 'Double album', Type: 'MusicAlbum', AlbumArtist: 'Artist', ProductionYear: 2020,
+    }] }),
+    Response.json({ Items: [first], TotalRecordCount: 2 }),
+    Response.json({ Items: [second], TotalRecordCount: 2 }),
+  ];
+  const fetch = t.mock.method(globalThis, 'fetch', async () => responses.shift());
+  const jellyfin = new Jellyfin({
+    address: new URL('https://example.test/'),
+    token: 'testtoken',
+    library: 'Music',
+    deviceId: 'test-device',
+  });
+  await jellyfin.connect();
+  const [album] = await jellyfin.searchCollections('album', 'Double');
+  assert.deepEqual(album, { kind: 'album', id: albumId, title: 'Double album', artist: 'Artist', year: 2020 });
+  const { tracks, skipped } = await jellyfin.collectionTracks(album);
+  assert.deepEqual(tracks.map((track) => track.title), ['Disc one', 'Disc two']);
+  assert.equal(skipped, 0);
+
+  const [search, firstPage, secondPage] = fetch.mock.calls.slice(2).map(({ arguments: [url] }) => url.searchParams);
+  assert.equal(search.get('includeItemTypes'), 'MusicAlbum');
+  assert.equal(search.get('parentId'), libraryId);
+  assert.equal(firstPage.get('parentId'), libraryId);
+  assert.equal(firstPage.get('albumIds'), albumId);
+  assert.equal(firstPage.get('sortBy'), 'ParentIndexNumber,IndexNumber,SortName');
+  assert.equal(secondPage.get('startIndex'), '1');
+});
+
+test('Jellyfin reads playlist pages in order, checks music library membership, and keeps duplicate tracks', async (t) => {
+  const playlistId = '4'.repeat(32);
+  const outside = { Id: '5'.repeat(32), Name: 'Outside the music library', Type: 'Audio' };
+  const video = { Id: '6'.repeat(32), Name: 'Video', Type: 'MusicVideo' };
+  const first = { Id: trackId, Name: 'First', Type: 'Audio' };
+  const second = { Id: '7'.repeat(32), Name: 'Second', Type: 'Audio' };
+  const responses = [
+    Response.json({ Id: userId }),
+    Response.json({ Items: [{ Id: libraryId, Name: 'Music', CollectionType: 'music' }] }),
+    Response.json({ Items: [{ Id: playlistId, Name: 'Evening playlist', Type: 'Playlist' }] }),
+    Response.json({ Items: [first, outside], TotalRecordCount: 5 }),
+    Response.json({ Items: [video, second, first], TotalRecordCount: 5 }),
+    Response.json({ Items: [second, first] }),
+  ];
+  const fetch = t.mock.method(globalThis, 'fetch', async () => responses.shift());
+  const jellyfin = new Jellyfin({
+    address: new URL('https://example.test/'),
+    token: 'testtoken',
+    library: 'Music',
+    deviceId: 'test-device',
+  });
+  await jellyfin.connect();
+  const [playlist] = await jellyfin.searchCollections('playlist', 'Evening');
+  const { tracks, skipped } = await jellyfin.collectionTracks(playlist);
+  assert.deepEqual(tracks.map((track) => track.id), [first.Id, second.Id, first.Id]);
+  assert.equal(skipped, 2);
+
+  const [search, firstPage, secondPage, membership] = fetch.mock.calls.slice(2).map(({ arguments: [url] }) => url);
+  assert.equal(search.searchParams.get('includeItemTypes'), 'Playlist');
+  assert.equal(search.searchParams.has('parentId'), false);
+  assert.equal(firstPage.pathname, `/Playlists/${playlistId}/Items`);
+  assert.equal(firstPage.searchParams.get('userId'), userId);
+  assert.equal(secondPage.searchParams.get('startIndex'), '2');
+  assert.equal(membership.searchParams.get('parentId'), libraryId);
+  assert.equal(membership.searchParams.get('recursive'), 'true');
+  assert.equal(membership.searchParams.get('ids'), [first.Id, outside.Id, second.Id].join(','));
+});
+
 for (const format of ['mp3', 'flac']) {
   test(`FFmpeg streams ${format} audio as Ogg Opus`, async () => {
     const { stdout: source } = await run('ffmpeg', [

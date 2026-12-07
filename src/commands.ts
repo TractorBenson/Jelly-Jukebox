@@ -4,7 +4,7 @@ import {
 } from 'discord.js';
 import type { AutocompleteInteraction, ChatInputCommandInteraction, Client, VoiceChannel } from 'discord.js';
 import type { discordConfig } from './config.js';
-import type { Jellyfin, Track } from './jellyfin.js';
+import type { CollectionKind, Jellyfin, MusicCollection, Track } from './jellyfin.js';
 import { PlaybackSession } from './playback.js';
 
 const play = new SlashCommandBuilder()
@@ -34,16 +34,34 @@ for (const [name, description] of Object.entries(randomActions)) {
 }
 random.addSubcommand((subcommand) => subcommand.setName('help').setDescription('查看随机播放用法'));
 
+const collectionNames = { album: '专辑', playlist: '歌单' };
+const orders = { original: '原顺序', shuffle: '随机顺序', reverse: '倒序' };
+
+function collectionCommand(kind: CollectionKind) {
+  const name = collectionNames[kind];
+  return new SlashCommandBuilder().setName(kind).setDescription(`搜索并播放 Jellyfin ${name}`)
+    .addSubcommand((command) => command.setName('play').setDescription(`将整份${name}加入队列`)
+      .addStringOption((option) => option.setName('query').setDescription(`输入${name}名，从候选中选择`)
+        .setRequired(true).setMaxLength(150).setAutocomplete(true))
+      .addStringOption((option) => option.setName('order').setDescription('本批曲目的顺序，默认原顺序')
+        .addChoices(...Object.entries(orders).map(([value, label]) => ({ name: label, value })))))
+    .addSubcommand((command) => command.setName('help').setDescription(`查看${name}播放用法`));
+}
+
 export const commands = [
   play.toJSON(),
   random.toJSON(),
+  collectionCommand('album').toJSON(),
+  collectionCommand('playlist').toJSON(),
   new SlashCommandBuilder().setName('help').setDescription('查看音乐 Bot 的命令和用法').toJSON(),
   ...Object.entries(controls).map(([name, description]) =>
     new SlashCommandBuilder().setName(name).setDescription(description).toJSON()),
 ];
 
 type MusicInteraction = ChatInputCommandInteraction | AutocompleteInteraction;
-const choicePrefix = 'track:';
+type SearchResult = Track | MusicCollection;
+const isCollectionKind = (kind: string): kind is CollectionKind => kind === 'album' || kind === 'playlist';
+const choiceValue = (item: SearchResult) => `${'kind' in item ? item.kind : 'track'}:${item.id}`;
 const suggestionLifetime = 120_000;
 const suggestionTimeout = 1_100;
 const truncate = (value: string, max: number) => value.length > max
@@ -54,7 +72,21 @@ const label = (text: string, max: number) => truncate(plain(text), max);
 const trackLabel = (track: Track) => label([track.title, track.artist, track.album]
   .filter(Boolean).join(' · '), 100);
 const trackText = (track: Track) => escapeMarkdown(trackLabel(track));
+const suggestionLabel = (item: SearchResult) => 'kind' in item
+  ? label([item.title, item.artist, item.year].filter(Boolean).join(' · '), 100) || '未命名项目'
+  : trackLabel(item) || '未命名歌曲';
 const privateReply = { flags: MessageFlags.Ephemeral as const, allowedMentions: { parse: [] } };
+
+function orderTracks(tracks: Track[], order: keyof typeof orders) {
+  if (order === 'original') return tracks;
+  const ordered = [...tracks];
+  if (order === 'reverse') return ordered.reverse();
+  for (let index = ordered.length - 1; index > 0; index--) {
+    const other = Math.floor(Math.random() * (index + 1));
+    [ordered[index], ordered[other]] = [ordered[other], ordered[index]];
+  }
+  return ordered;
+}
 
 export function installMusicHandlers(
   client: Client,
@@ -65,25 +97,25 @@ export function installMusicHandlers(
   let shuttingDown = false;
   const searches = new Map<string, AbortController>();
   const suggestions = new Map<string, {
-    batches: { channelId: string; tracks: Track[]; expiresAt: number }[];
+    batches: { channelId: string; items: SearchResult[]; expiresAt: number }[];
     timer: ReturnType<typeof setTimeout>;
   }>();
 
-  function rememberSuggestions(userId: string, channelId: string, tracks: Track[]) {
+  function rememberSuggestions(userId: string, channelId: string, items: SearchResult[]) {
     const now = Date.now();
     const previous = suggestions.get(userId);
     clearTimeout(previous?.timer);
     const batches = previous?.batches.filter((batch) => batch.expiresAt > now).slice(0, 2) ?? [];
-    batches.unshift({ channelId, tracks, expiresAt: now + suggestionLifetime });
+    batches.unshift({ channelId, items, expiresAt: now + suggestionLifetime });
     const timer = setTimeout(() => suggestions.delete(userId), suggestionLifetime);
     suggestions.set(userId, { batches, timer });
   }
 
-  function suggestedTrack(userId: string, channelId: string, id: string) {
+  function suggestedItem(userId: string, channelId: string, value: string) {
     const now = Date.now();
     for (const batch of suggestions.get(userId)?.batches ?? []) {
       if (batch.channelId !== channelId || batch.expiresAt <= now) continue;
-      const match = batch.tracks.find((track) => track.id === id);
+      const match = batch.items.find((item) => choiceValue(item) === value);
       if (match) return match;
     }
   }
@@ -94,7 +126,7 @@ export function installMusicHandlers(
 
     const channel = interaction.guild.voiceStates.cache.get(interaction.user.id)?.channel;
     if (channel?.type !== ChannelType.GuildVoice) return '请先加入一个普通语音频道。';
-    const startsPlayback = interaction.commandName === 'play'
+    const startsPlayback = interaction.commandName === 'play' || isCollectionKind(interaction.commandName)
       || (interaction.isChatInputCommand() && interaction.commandName === 'random'
         && interaction.options.getSubcommand() !== 'off');
     if (session && session.channelId !== channel.id && (session.busy || !startsPlayback)) {
@@ -119,8 +151,9 @@ export function installMusicHandlers(
     searches.get(userId)?.abort();
     const focused = interaction.options.getFocused(true);
     const query = focused.value.trim();
+    const kind = isCollectionKind(interaction.commandName) ? interaction.commandName : 'track';
     const channel = getVoiceChannel(interaction);
-    if (focused.name !== 'query' || !query || query.length > 150 || query.startsWith(choicePrefix)
+    if (focused.name !== 'query' || !query || query.length > 150 || query.startsWith(`${kind}:`)
       || typeof channel === 'string') {
       await interaction.respond([]);
       return;
@@ -130,16 +163,17 @@ export function installMusicHandlers(
     searches.set(userId, controller);
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(suggestionTimeout)]);
     try {
-      const tracks = await jellyfin.search(query, signal).catch(() => []);
+      const search = kind === 'track' ? jellyfin.search(query, signal) : jellyfin.searchCollections(kind, query, signal);
+      const items = await search.catch(() => []);
       const currentChannel = getVoiceChannel(interaction);
-      if (signal.aborted || typeof currentChannel === 'string' || currentChannel.id !== channel.id || !tracks.length) {
+      if (signal.aborted || typeof currentChannel === 'string' || currentChannel.id !== channel.id || !items.length) {
         await interaction.respond([]);
         return;
       }
-      rememberSuggestions(userId, channel.id, tracks);
-      await interaction.respond(tracks.map((track) => ({
-        name: trackLabel(track) || '未命名歌曲',
-        value: choicePrefix + track.id,
+      rememberSuggestions(userId, channel.id, items);
+      await interaction.respond(items.map((item) => ({
+        name: suggestionLabel(item),
+        value: choiceValue(item),
       })));
     } finally {
       if (searches.get(userId) === controller) searches.delete(userId);
@@ -147,19 +181,24 @@ export function installMusicHandlers(
   }
 
   async function handlePlay(interaction: ChatInputCommandInteraction, channel: VoiceChannel) {
+    const kind = isCollectionKind(interaction.commandName) ? interaction.commandName : 'track';
+    const name = kind === 'track' ? '歌曲' : collectionNames[kind];
     const query = interaction.options.getString('query', true).trim();
     if (!query) {
-      await interaction.reply({ ...privateReply, content: '请输入歌曲名称。' });
+      await interaction.reply({ ...privateReply, content: `请输入${name}名称。` });
       return;
     }
 
     const previous = session?.channelId === channel.id ? session : undefined;
-    const selected = query.startsWith(choicePrefix);
+    const selected = query.startsWith(`${kind}:`);
     const choice = selected
-      ? suggestedTrack(interaction.user.id, channel.id, query.slice(choicePrefix.length))
+      ? suggestedItem(interaction.user.id, channel.id, query)
       : undefined;
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-    const track = selected ? choice : await jellyfin.exactTrack(query);
+    const item = selected ? choice : kind === 'track'
+      ? await jellyfin.exactTrack(query)
+      : await jellyfin.exactCollection(kind, query);
+    const batch = item && item !== 'ambiguous' && 'kind' in item ? await jellyfin.collectionTracks(item) : undefined;
     if (shuttingDown) return;
     const currentChannel = getVoiceChannel(interaction);
     if (typeof currentChannel === 'string') {
@@ -167,28 +206,41 @@ export function installMusicHandlers(
       return;
     }
     if (currentChannel.id !== channel.id || (previous && previous !== session)) {
-      await interaction.editReply('语音频道或播放会话已变更，请重新执行 /play。');
+      await interaction.editReply('语音频道或播放会话已变更，请重新执行指令。');
       return;
     }
-    if (!track || track === 'ambiguous') {
-      let content = '没找到完全匹配的歌曲，请输入部分歌名并从输入框候选中选择。';
-      if (selected) content = '这首候选已失效，请重新输入歌名并选择。';
-      else if (track === 'ambiguous') content = '无法确定唯一曲目，请从输入框候选中选择。';
+    if (!item || item === 'ambiguous') {
+      let content = `没找到完全匹配的${name}，请从输入框候选中选择。`;
+      if (selected) content = `这个候选已失效，请重新输入${name}名称并选择。`;
+      else if (item === 'ambiguous') content = `无法确定唯一${name}，请从输入框候选中选择。`;
       await interaction.editReply(content);
       return;
     }
 
+    const tracks = 'kind' in item ? batch?.tracks ?? [] : [item];
+    if (!tracks.length) {
+      await interaction.editReply(`这份${name}里没有当前音乐库内可播放的歌曲。`);
+      return;
+    }
     const notify = notifier(interaction);
     const target = sessionFor(currentChannel, notify);
     if (typeof target === 'string') {
       await interaction.editReply(target);
       return;
     }
-    target.enqueue({ track, notify });
-    await interaction.editReply({
-      content: `已加入队列 · ${trackText(track)}`,
-      allowedMentions: { parse: [] },
-    });
+    let content: string;
+    if ('kind' in item) {
+      const requestedOrder = interaction.options.getString('order');
+      const order = requestedOrder === 'reverse' || requestedOrder === 'shuffle' ? requestedOrder : 'original';
+      const ordered = orderTracks(tracks, order);
+      target.enqueueBatch(ordered.map((track) => ({ track, notify })));
+      const skipped = batch?.skipped ? `，另有 ${batch.skipped} 项不在播放范围内` : '';
+      content = `已将《${escapeMarkdown(label(item.title, 100))}》按${orders[order]}加入队列，共 ${tracks.length} 首${skipped}。`;
+    } else {
+      target.enqueue({ track: item, notify });
+      content = `已加入队列 · ${trackText(item)}`;
+    }
+    await interaction.editReply({ content, allowedMentions: { parse: [] } });
   }
 
   function sessionFor(channel: VoiceChannel, notify: ReturnType<typeof notifier>) {
@@ -272,6 +324,28 @@ export function installMusicHandlers(
           ...Object.entries(controls).map(([name, description]) => `\`/${name}\` · ${description}`),
           '',
           '随机播放用法请查看 `/random help`。',
+          '整张专辑和整份歌单的用法请查看 `/album help` 和 `/playlist help`。',
+        ].join('\n'),
+      });
+      return;
+    }
+    if (isCollectionKind(interaction.commandName) && interaction.options.getSubcommand() === 'help'
+      && interaction.guildId === config.guildId) {
+      const kind = interaction.commandName;
+      const name = collectionNames[kind];
+      await interaction.reply({
+        ...privateReply,
+        content: [
+          `**${name}播放用法**`,
+          `使用 \`/${kind} play\` 输入${name}名，从候选中选择后发送，曲目会整批加入队尾。`,
+          '',
+          '`order:original` · 默认，按原顺序加入',
+          '`order:shuffle` · 将本批曲目打乱后加入',
+          '`order:reverse` · 将本批曲目的原顺序反转后加入',
+          '',
+          kind === 'album'
+            ? '专辑的原顺序按碟号、曲号排列。'
+            : '可选择 Bot 的 Jellyfin 账号能访问的歌单，只播放配置音乐库内的歌曲。',
         ].join('\n'),
       });
       return;
@@ -300,7 +374,7 @@ export function installMusicHandlers(
       return;
     }
 
-    if (interaction.commandName === 'play') {
+    if (interaction.commandName === 'play' || isCollectionKind(interaction.commandName)) {
       await handlePlay(interaction, channel);
       return;
     }
@@ -343,7 +417,7 @@ export function installMusicHandlers(
   client.on('interactionCreate', (interaction) => {
     if (shuttingDown) return;
     if (interaction.isAutocomplete()) {
-      if (interaction.commandName === 'play') {
+      if (interaction.commandName === 'play' || isCollectionKind(interaction.commandName)) {
         void autocomplete(interaction).catch(() => console.warn('Could not acknowledge Discord autocomplete.'));
       }
       return;

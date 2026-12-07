@@ -88,7 +88,7 @@ docker compose up -d --no-build music-bot
 docker compose logs -f --tail=30 music-bot
 ```
 
-看到 `Connected to the configured Jellyfin music library.` 表示曲库鉴权成功。看到 `Discord music commands registered and ready.` 后，在 Discord 测试 `/help`、`/random help` 及实际有声播放。Jellyfin 检查只验证用户和曲库，语音连接、编码和收听效果需要靠实际试听验收。
+看到 `Connected to the configured Jellyfin music library.` 表示曲库鉴权成功。看到 `Discord music commands registered and ready.` 后，在 Discord 检查 `/help` 及各功能的帮助子命令。测试单曲点歌，并选一张专辑和一份 Bot 有权访问的歌单试听。Jellyfin 检查只验证用户和曲库，语音连接、编码和收听效果需要靠实际试听验收。
 
 ## 回退
 
