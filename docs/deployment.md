@@ -5,7 +5,7 @@
 ## 首次配置
 
 1. 在 [Discord Developer Portal](https://discord.com/developers/applications) 创建专用 Application，从 **General Information** 复制 Application ID，从 **Bot** 页面取得 Bot Token。在 **Installation** 启用 **Guild Install**，选择 `bot` 和 `applications.commands`，由有 **Manage Server** 权限的成员安装到目标服务器。
-2. 在 Discord 开启开发者模式，复制服务器 ID 和指定点歌角色 ID。给 Bot 在目标语音频道的 **View Channel**、**Connect** 和 **Speak** 权限。文本频道的 **Send Messages** 权限用于播放错误和断线提示。
+2. 在 Discord 开启开发者模式，复制服务器 ID 和指定点歌角色 ID。如需在无人退出判断中排除带有某个角色的成员，也复制该角色的 ID。给 Bot 在目标语音频道的 **View Channel**、**Connect** 和 **Speak** 权限。文本频道的 **Send Messages** 权限用于播放错误和断线提示。
 3. 在 Jellyfin 创建非管理员专用用户，允许访问和播放目标音乐库。使用该用户登录取得响应里的 `AccessToken`。Bot 启动时会调用 `/Users/Me` 核对用户身份。
 4. 首次部署时从 [配置模板](../.env.example) 创建 `.env`。按下表填写所需配置。将 `.env` 权限设为 `600`，避免提交或分享含有实际凭据的文件。
 
@@ -31,7 +31,7 @@ chmod 600 .env
 
 | Jellyfin 部署方式 | Bot 配置 |
 | --- | --- |
-| 本机端口仅绑定 `127.0.0.1:8096` | 当前服务器的 [Compose 覆盖文件](../compose.override.yaml) 让 Bot 使用 Linux 宿主机网络。设置 `JELLYFIN_URL=http://127.0.0.1:8096`。 |
+| 本机端口仅绑定 `127.0.0.1:8096` | [Compose 覆盖文件](../compose.override.yaml) 让 Bot 使用 Linux 宿主机网络。设置 `JELLYFIN_URL=http://127.0.0.1:8096`。 |
 | 本机端口可从 Docker 网桥访问 | 使用 [基础 Compose 配置](../compose.yaml) 和 `http://host.docker.internal:8096`。可用 `docker compose -f compose.yaml` 运行后文命令。 |
 | 只在另一个容器网络内监听 | 用 Compose 覆盖文件将 Bot 加入 Jellyfin 的外部 Docker 网络，设置容器可解析的服务名及端口。 |
 | 通过反向代理访问 | 填写容器可达的基础 URL，保留反向代理的路径前缀，以实际 HTTPS 地址为准。 |
@@ -40,7 +40,7 @@ chmod 600 .env
 
 ### 获取或刷新 Jellyfin 用户令牌
 
-如果当前服务器使用 `http://127.0.0.1:8096`，填好 `.env` 的服务器 ID 和 Jellyfin URL，并保留 `JELLYFIN_ACCESS_TOKEN=` 这一行。运行下面的脚本，按提示输入专用账号和密码。脚本会验证新令牌，再写入 `.env`。
+如果 Jellyfin 地址是 `http://127.0.0.1:8096`，填好 `.env` 的服务器 ID 和 Jellyfin URL，并保留 `JELLYFIN_ACCESS_TOKEN=` 这一行。运行下面的脚本，按提示输入专用账号和密码。脚本会验证新令牌，再写入 `.env`。
 
 ```sh
 python3 scripts/refresh-jellyfin-token.py
@@ -141,3 +141,39 @@ docker compose logs --since=30m --timestamps music-bot
 ```
 
 在 Discord 中使用命令见 [功能与命令](commands.md)。发布前的变更检查见 [开发与特性更新](development.md)。
+
+## 私有配置与 Git 历史清理
+
+实际的 Discord 应用、服务器和角色 ID、Bot Token、Jellyfin 地址、曲库名称或 ID、用户令牌都放在本地 `.env`。Jellyfin 登录账号和密码在刷新令牌时输入。提交前检查暂存区，配置模板保留空值和通用示例。使用下列命令确认私有配置被忽略，以及索引中只有 `.env.example` 这样的公共模板。
+
+```sh
+git check-ignore -- .env .env.local info.md
+git ls-files -- .env '.env.*' info.md
+```
+
+如果私有值曾经提交，即使随后删除，也要清理包含旧值的文件版本和提交消息。令牌或密码一旦泄露，先轮换凭据并用新值更新本地配置，再处理 Git 历史。
+
+1. 列出所有曾经含有私有信息的文件路径和旧值。整份私有文件从历史移除，混在源码、文档或提交消息里的值用通用占位符替换。先检查工作区和暂存区，修正当前文件。保留暂存区为空，以便稍后更换索引。
+2. 在 Git 工作区外建权限为 `700` 的临时目录，把替换规则保存在该目录内。每行使用 `literal:原值==>占位符` 格式。用编辑器填写，避免实际值进入命令历史。
+
+   ```sh
+   umask 077
+   private_dir=$(mktemp -d /tmp/music-bot-privacy.XXXXXX)
+   ${EDITOR:-vi} "$private_dir/replacements.txt"
+   ```
+
+3. 在独立的镜像克隆中执行 [`git filter-repo`](https://github.com/newren/git-filter-repo/blob/main/Documentation/git-filter-repo.txt)。下面以根目录的 `.env`、`info.md` 为例，按实际历史补充旧文件名及其他私有配置文件路径。使用支持 `--sensitive-data-removal` 的版本。
+
+   ```sh
+   git clone --mirror --no-local . "$private_dir/history.git"
+   git -C "$private_dir/history.git" filter-repo \
+     --sensitive-data-removal --no-fetch \
+     --invert-paths --path .env --path info.md \
+     --replace-text "$private_dir/replacements.txt" \
+     --replace-message "$private_dir/replacements.txt"
+   ```
+
+4. 在清理副本运行 `git fsck --strict`。通过 `git log --all -- .env info.md` 确认已移除的路径没有提交，用私有值清单扫描所有保留的分支、标签、文件和提交消息。仅输出匹配的文件名或变量名。核对各分支的新旧文件差异与预期一致。
+5. 用清理副本准备新的 `.git`，再替换旧的 `.git`。先将镜像从 bare 仓库转换为普通工作区的 Git 元数据（设置 `core.bare=false`，用 `git read-tree HEAD` 初始化索引）。核对原仓库的引用和暂存区仍与检查时一致。把旧 `.git` 移到仓库外的私有备份目录，再装入新的 `.git`。然后用 `git status`、`git check-ignore` 和历史扫描复核。工作区文件和 `.env` 原地保留，旧备份和替换规则需按私有资料存放。
+
+如果旧历史已推送，按远端的分支、标签和拉取请求引用一并处理。外部克隆或缓存可能仍保留旧数据。详见 [GitHub 的历史清理指南](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/removing-sensitive-data-from-a-repository)。
