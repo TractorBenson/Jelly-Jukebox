@@ -14,3 +14,4 @@ Jelly Jukebox 是一个 Discord 音乐 Bot。拥有指定角色的成员可以�
 | [架构设计](docs/architecture.md) | 模块职责、播放流程、权限和状态管理 |
 | [开发与特性更新](docs/development.md) | 本地开发、命令与帮助更新、测试和交付 |
 | [部署与维护](docs/deployment.md) | 首次配置、升级、回退及常见故障排查 |
+| [路线图](docs/roadmap.md) | 已讨论的功能想法、建议优先级和待确认的设计问题 |
