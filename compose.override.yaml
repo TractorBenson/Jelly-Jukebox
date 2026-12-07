@@ -1,0 +1,4 @@
+services:
+  music-bot:
+    network_mode: host
+    extra_hosts: !reset []

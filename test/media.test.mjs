@@ -1,0 +1,127 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { Readable } from 'node:stream';
+import { test } from 'node:test';
+import { promisify } from 'node:util';
+import { encodeOpus } from '../dist/audio.js';
+import { Jellyfin } from '../dist/jellyfin.js';
+
+const userId = '1'.repeat(32);
+const libraryId = '2'.repeat(32);
+const trackId = '3'.repeat(32);
+const run = promisify(execFile);
+
+test('Jellyfin scopes search and preserves the base path, including for authenticated streaming', async (t) => {
+  const requests = [];
+  const responses = [
+    Response.json({ Id: userId, Policy: { IsAdministrator: false } }),
+    Response.json({ Items: [{ Id: libraryId, Name: 'Music', CollectionType: 'music' }] }),
+    Response.json({ Items: [
+      { Id: trackId, Name: 'Same Title', Type: 'Audio', Artists: ['Artist'], Album: 'Album' },
+      { Id: '4'.repeat(32), Name: 'Same Title', Type: 'MusicVideo' },
+    ] }),
+    new Response('test audio'),
+  ];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    requests.push({ url, options });
+    return responses.shift();
+  });
+
+  const jellyfin = new Jellyfin({
+    address: new URL('https://example.test/jellyfin/'),
+    token: 'testtoken',
+    library: 'Music',
+    deviceId: 'test-device',
+  });
+  await jellyfin.connect();
+  const tracks = await jellyfin.search('歌 & Song');
+  assert.deepEqual(tracks, [{ id: trackId, title: 'Same Title', artist: 'Artist', album: 'Album' }]);
+  const stream = await jellyfin.openAudio(tracks[0], new AbortController().signal);
+  assert.equal((await stream.toArray()).map(String).join(''), 'test audio');
+
+  assert.deepEqual(requests.map(({ url }) => url.pathname), [
+    '/jellyfin/Users/Me', '/jellyfin/UserViews', '/jellyfin/Items', `/jellyfin/Audio/${trackId}/stream`,
+  ]);
+  assert.equal(requests[2].url.searchParams.get('userId'), userId);
+  assert.equal(requests[2].url.searchParams.get('parentId'), libraryId);
+  assert.equal(requests[2].url.searchParams.get('includeItemTypes'), 'Audio');
+  assert.equal(requests[2].url.searchParams.get('searchTerm'), '歌 & Song');
+  assert.equal(requests[3].url.search, '?static=true');
+  for (const { url, options } of requests) {
+    assert.match(options.headers.Authorization, /Token="testtoken"/);
+    assert.equal(options.redirect, 'error');
+    assert.doesNotMatch(url.href, /testtoken/);
+  }
+});
+
+test('Jellyfin rejects an invalid user credential before making library requests', async (t) => {
+  const request = t.mock.method(globalThis, 'fetch', async () => new Response('Private response', { status: 401 }));
+  const jellyfin = new Jellyfin({
+    address: new URL('https://example.test/'),
+    token: 'testtoken',
+    library: 'Music',
+    deviceId: 'test-device',
+  });
+  await assert.rejects(jellyfin.connect(), { message: 'Jellyfin returned HTTP 401.' });
+  assert.equal(request.mock.callCount(), 1);
+});
+
+test('Jellyfin random selection stays in the music library and avoids back-to-back repeats when possible', async (t) => {
+  const repeat = { Id: trackId, Name: 'Previous', Type: 'Audio' };
+  const other = { Id: '4'.repeat(32), Name: 'Another', Type: 'Audio' };
+  const responses = [
+    Response.json({ Id: userId }),
+    Response.json({ Items: [{ Id: libraryId, Name: 'Music', CollectionType: 'music' }] }),
+    Response.json({ Items: [repeat, other] }),
+    Response.json({ Items: [repeat] }),
+    Response.json({ Items: [] }),
+  ];
+  const fetch = t.mock.method(globalThis, 'fetch', async () => responses.shift());
+  const jellyfin = new Jellyfin({
+    address: new URL('https://example.test/'),
+    token: 'testtoken',
+    library: 'Music',
+    deviceId: 'test-device',
+  });
+  await jellyfin.connect();
+  assert.equal((await jellyfin.randomTrack(trackId)).id, other.Id);
+  assert.equal((await jellyfin.randomTrack(trackId)).id, trackId);
+  assert.equal(await jellyfin.randomTrack(), undefined);
+
+  const [url] = fetch.mock.calls[2].arguments;
+  assert.equal(url.pathname, '/Items');
+  assert.equal(url.searchParams.get('sortBy'), 'Random');
+  assert.equal(url.searchParams.get('parentId'), libraryId);
+  assert.equal(url.searchParams.get('userId'), userId);
+  assert.equal(url.searchParams.get('includeItemTypes'), 'Audio');
+  assert.equal(url.searchParams.has('searchTerm'), false);
+});
+
+for (const format of ['mp3', 'flac']) {
+  test(`FFmpeg streams ${format} audio as Ogg Opus`, async () => {
+    const { stdout: source } = await run('ffmpeg', [
+      '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'sine=duration=0.2',
+      '-f', format, 'pipe:1',
+    ], { encoding: 'buffer', timeout: 5000 });
+    const encoder = encodeOpus(Readable.from([source]), AbortSignal.timeout(5000));
+    const [chunks] = await Promise.all([encoder.output.toArray(), encoder.done]);
+    const result = Buffer.concat(chunks);
+    assert.equal(result.subarray(0, 4).toString(), 'OggS');
+    assert.ok(result.includes(Buffer.from('OpusHead')));
+  });
+}
+
+test('FFmpeg rejects corrupt audio', async () => {
+  const encoder = encodeOpus(Readable.from([Buffer.from('invalid audio')]), AbortSignal.timeout(5000));
+  await assert.rejects(Promise.all([encoder.output.toArray(), encoder.done]));
+});
+
+test('Aborting a track tears down a stalled input stream', async () => {
+  const controller = new AbortController();
+  const input = new Readable({ read() {} });
+  const encoder = encodeOpus(input, controller.signal);
+  const result = assert.rejects(encoder.done, { name: 'AbortError' });
+  controller.abort();
+  await result;
+  assert.equal(input.destroyed, true);
+});

@@ -1,0 +1,122 @@
+# 部署与维护
+
+在有权访问 Docker daemon 的服务器终端，从项目根目录执行下列命令。服务使用 Docker Compose 构建，Bot 容器需要访问 Jellyfin，并能向 Discord 建立 HTTPS、WebSocket 和语音 UDP 连接。
+
+## 首次配置
+
+1. 在 [Discord Developer Portal](https://discord.com/developers/applications) 创建专用 Application，从 **General Information** 复制 Application ID，从 **Bot** 页面取得 Bot Token。在 **Installation** 启用 **Guild Install**，选择 `bot` 和 `applications.commands`，由有 **Manage Server** 权限的成员安装到目标服务器。
+2. 在 Discord 开启开发者模式，复制服务器 ID 和指定点歌角色 ID。给 Bot 在目标语音频道的 **View Channel**、**Connect** 和 **Speak** 权限。文本频道的 **Send Messages** 权限用于播放错误和断线提示。
+3. 在 Jellyfin 创建非管理员专用用户，允许访问和播放目标音乐库。使用该用户登录取得响应里的 `AccessToken`。Bot 启动时会调用 `/Users/Me` 核对用户身份。
+4. 首次部署时从 [配置模板](../.env.example) 创建 `.env`。填入下表所有配置。将 `.env` 权限设为 `600`，避免提交或分享含有实际凭据的文件。
+
+```sh
+if [ ! -e .env ]; then
+  (umask 077; cp .env.example .env)
+fi
+chmod 600 .env
+```
+
+| 环境变量 | 值 |
+| --- | --- |
+| `DISCORD_APPLICATION_ID` | Discord Application ID |
+| `DISCORD_GUILD_ID` | 目标 Discord 服务器 ID |
+| `DISCORD_DJ_ROLE_ID` | 允许点歌和播放控制的角色 ID |
+| `DISCORD_BOT_TOKEN` | Discord Bot Token |
+| `JELLYFIN_URL` | Bot 运行环境可达的 Jellyfin 基础 URL，包含适用的反向代理路径 |
+| `JELLYFIN_LIBRARY` | 音乐库的精确名称，遇到同名库时可填库 ID |
+| `JELLYFIN_ACCESS_TOKEN` | 专用非管理员 Jellyfin 用户的登录令牌 |
+
+### Jellyfin 地址
+
+| Jellyfin 部署方式 | Bot 配置 |
+| --- | --- |
+| 本机端口仅绑定 `127.0.0.1:8096` | 当前服务器的 [Compose 覆盖文件](../compose.override.yaml) 让 Bot 使用 Linux 宿主机网络。设置 `JELLYFIN_URL=http://127.0.0.1:8096`。 |
+| 本机端口可从 Docker 网桥访问 | 使用 [基础 Compose 配置](../compose.yaml) 和 `http://host.docker.internal:8096`。可用 `docker compose -f compose.yaml` 运行后文命令。 |
+| 只在另一个容器网络内监听 | 用 Compose 覆盖文件将 Bot 加入 Jellyfin 的外部 Docker 网络，设置容器可解析的服务名及端口。 |
+| 通过反向代理访问 | 填写容器可达的基础 URL，保留反向代理的路径前缀，以实际 HTTPS 地址为准。 |
+
+后文命令会使用 Compose 默认加载的覆盖配置。如果使用自定义的 Compose 文件组合，请在检查、启动和查看日志时始终使用同一组文件。
+
+### 获取或刷新 Jellyfin 用户令牌
+
+如果当前服务器使用 `http://127.0.0.1:8096`，填好 `.env` 的服务器 ID 和 Jellyfin URL，并保留 `JELLYFIN_ACCESS_TOKEN=` 这一行。运行下面的脚本，按提示输入专用账号和密码。脚本会验证新令牌，再写入 `.env`。
+
+```sh
+python3 scripts/refresh-jellyfin-token.py
+```
+
+如果使用其他 Jellyfin URL，在能够访问该地址的终端用以下命令取得令牌。需要 Bash、`curl` 和 `jq`。命令将令牌写入权限受限的临时文件，复制到 `.env` 后删除该临时文件。
+
+```bash
+(
+  set -euo pipefail
+  read -rp 'Jellyfin URL: ' jellyfin_url
+  read -rp 'Discord server ID: ' guild_id
+  [[ $guild_id =~ ^[0-9]{17,20}$ ]]
+  read -rp 'Jellyfin username: ' username
+  read -rsp 'Jellyfin password: ' password
+  printf '\n'
+  umask 077
+  token_file=$(mktemp)
+  trap 'rm -f -- "$token_file"' EXIT
+  printf '%s' "$password" |
+    jq -Rs --arg username "$username" '{Username: $username, Pw: .}' |
+    curl --silent --show-error --fail --max-time 15 \
+      -H 'Content-Type: application/json' \
+      -H "Authorization: MediaBrowser Client=\"Discord Music Bot\", Device=\"Discord Bot\", DeviceId=\"discord-music-${guild_id}\", Version=\"1.0.0\"" \
+      --data-binary @- "${jellyfin_url%/}/Users/AuthenticateByName" |
+    jq -er '.AccessToken | select(type == "string" and length > 0)' > "$token_file"
+  printf '令牌保存在 %s\n' "$token_file"
+  read -rp '把令牌填入 .env 后按 Enter 删除临时文件。' _
+)
+```
+
+## 启动和更新
+
+首次部署与源码更新使用同一组命令。先构建新镜像，再从同一网络环境检查 Jellyfin。检查成功后启动或更新服务。
+
+```sh
+docker compose config --quiet &&
+docker compose build &&
+docker compose run --rm --no-deps music-bot node dist/index.js --check-jellyfin &&
+docker compose up -d --no-build music-bot
+```
+
+只改 `.env` 或 Compose 网络时，重新执行 Jellyfin 检查，然后用 `docker compose up -d --no-build --force-recreate music-bot` 载入新配置。更换容器会清空播放队列和连续随机状态。
+
+```sh
+docker compose logs -f --tail=30 music-bot
+```
+
+看到 `Connected to the configured Jellyfin music library.` 表示曲库鉴权成功。看到 `Discord music commands registered and ready.` 后，在 Discord 测试 `/help`、`/random help` 及实际有声播放。Jellyfin 检查只验证用户和曲库，语音连接、编码和收听效果需要靠实际试听验收。
+
+## 回退
+
+在更新前可为正在运行的镜像保留一个本地回退标签。以下标签和命令使用当前默认 Compose 项目名 `music-bot`。
+
+```sh
+running_container="$(docker compose ps -q music-bot)"
+test -n "$running_container" &&
+  docker image tag "$(docker inspect --format '{{.Image}}' "$running_container")" music-bot-music-bot:rollback
+```
+
+需要回退时恢复旧镜像标签，再重新创建容器。如果更新同时修改了 Compose 或环境变量，也要恢复与旧镜像兼容的配置。服务启动时会重新注册该版本的 Discord 指令。
+
+```sh
+docker image tag music-bot-music-bot:rollback music-bot-music-bot:latest &&
+docker compose up -d --no-build --pull never --force-recreate music-bot
+```
+
+## 常见故障
+
+| 表现 | 排查方式 |
+| --- | --- |
+| BuildKit 在下载 Node 基础镜像时失败 | 尝试先运行 `docker pull node:24-bookworm-slim`，再构建。可用 `docker compose build --build-arg NODE_IMAGE=node:24-bookworm` 选用同系列的完整镜像。 |
+| `Cannot reach Jellyfin` | 检查 Bot 容器所用的地址及网络。宿主机访问 `http://127.0.0.1:8096/System/Info/Public` 成功可以确认本机监听，容器连通性以 `--check-jellyfin` 的结果为准。 |
+| `Jellyfin returned HTTP 401` | 确认 `.env` 中的是该 Jellyfin 实例签发的用户令牌。用上述流程重新登录并验证令牌。 |
+| 找不到音乐库 | 检查账号能否看到并播放该库，核对音乐库精确名称或 ID。 |
+| Discord 里看不到命令 | 检查启动日志、Bot 安装状态、目标服务器 ID 和 Application ID。确认运行的是刚构建的镜像。 |
+| Bot 提示语音频道权限不足或频道已满 | 在目标语音频道的权限页核对 Bot 的查看、连接和发言权限，以及频道人数上限。 |
+| Bot 能入频道但没有声音 | 查看 Bot 日志，验证另一个已知可播放的曲目。检查 Bot 是否被服务器静音，以及是否能与 Discord 语音服务器交换 UDP 数据。 |
+
+在 Discord 中使用命令见 [功能与命令](commands.md)。发布前的变更检查见 [开发与特性更新](development.md)。
